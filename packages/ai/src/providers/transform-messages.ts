@@ -12,12 +12,26 @@ import type {
 const NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not support images)";
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)";
 
-function replaceImagesWithPlaceholder(content: (TextContent | ImageContent)[], placeholder: string): TextContent[] {
-	const result: TextContent[] = [];
+// A media block is carried as ImageContent but may hold video/audio, distinguished
+// by mimeType. It is supported when the model declares the matching modality.
+function mediaModalitySupported<TApi extends Api>(block: ImageContent, model: Model<TApi>): boolean {
+	const mimeType = block.mimeType ?? "";
+	if (mimeType.startsWith("video/")) return model.input.includes("video");
+	if (mimeType.startsWith("audio/")) return model.input.includes("audio");
+	return model.input.includes("image");
+}
+
+function replaceImagesWithPlaceholder<TApi extends Api>(
+	content: (TextContent | ImageContent)[],
+	model: Model<TApi>,
+	placeholder: string,
+): (TextContent | ImageContent)[] {
+	const result: (TextContent | ImageContent)[] = [];
 	let previousWasPlaceholder = false;
 
 	for (const block of content) {
-		if (block.type === "image") {
+		// Only downgrade media the model can't consume; keep supported image/video/audio.
+		if (block.type === "image" && !mediaModalitySupported(block, model)) {
 			if (!previousWasPlaceholder) {
 				result.push({ type: "text", text: placeholder });
 			}
@@ -26,29 +40,30 @@ function replaceImagesWithPlaceholder(content: (TextContent | ImageContent)[], p
 		}
 
 		result.push(block);
-		previousWasPlaceholder = block.text === placeholder;
+		previousWasPlaceholder = block.type === "text" && block.text === placeholder;
 	}
 
 	return result;
 }
 
 function downgradeUnsupportedImages<TApi extends Api>(messages: Message[], model: Model<TApi>): Message[] {
-	if (model.input.includes("image")) {
-		return messages;
-	}
-
+	// No early-return on image capability: a model can support image but NOT
+	// video/audio (and vice versa). Media rides as ImageContent + mimeType, so we
+	// check every block per modality. Without this, an unsupported video/audio part
+	// slips through to providers with no content filter (anthropic, google, bedrock,
+	// mistral, cloudflare) and 400s on a video/* media_type inside an image block.
 	return messages.map((msg) => {
 		if (msg.role === "user" && Array.isArray(msg.content)) {
 			return {
 				...msg,
-				content: replaceImagesWithPlaceholder(msg.content, NON_VISION_USER_IMAGE_PLACEHOLDER),
+				content: replaceImagesWithPlaceholder(msg.content, model, NON_VISION_USER_IMAGE_PLACEHOLDER),
 			};
 		}
 
 		if (msg.role === "toolResult") {
 			return {
 				...msg,
-				content: replaceImagesWithPlaceholder(msg.content, NON_VISION_TOOL_IMAGE_PLACEHOLDER),
+				content: replaceImagesWithPlaceholder(msg.content, model, NON_VISION_TOOL_IMAGE_PLACEHOLDER),
 			};
 		}
 
